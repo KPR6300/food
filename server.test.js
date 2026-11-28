@@ -116,8 +116,8 @@ test("COD and UPI orders enforce menu availability and owner settings", async (c
   assert.ok(initialMenuData.items.every((item) => item.available === false));
   assert.deepEqual(initialMenuData.items.map((item) => [item.id, item.name, item.price]), [
     ["butter-paneer", "Butter Paneer Bowl", 289],
-    ["chicken-biryani-full", "Chicken Biryani Full", 190],
-    ["chicken-biryani-mini", "Chicken Biryani Mini", 120],
+    ["chicken-biryani-full", "Chicken Biryani Full", 220],
+    ["chicken-biryani-mini", "Chicken Biryani Mini", 160],
     ["egg-fried-rice", "Egg Fried Rice", 149],
     ["dal-khichdi", "Ghee Khichdi & Tadka", 229],
     ["masala-fries", "Chatpata Masala Fries", 149],

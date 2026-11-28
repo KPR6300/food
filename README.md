@@ -12,7 +12,7 @@ Set the connection URI in the ignored local `.env` file:
 MONGODB_URI=mongodb://127.0.0.1:27017/bhargavi_cloud
 ```
 
-For Atlas, use the connection URI from your Atlas cluster instead, and keep its username/password private in `.env`. If your URI does not include a database name, set `MONGODB_DB=bhargavi_cloud`.
+MongoDB Compass is only a client for viewing data; it is not the database server. For local development, the URI above connects to MongoDB Server on your PC. To view the same production data in Compass and use the site on Render, use a MongoDB Atlas cluster and connect both Compass and Render to that cluster.
 
 Install dependencies and start the site:
 
@@ -48,9 +48,15 @@ Customers can leave one 1–5 star rating and an optional comment after the orde
 
 Orders, menu availability, and push subscriptions are saved in MongoDB.
 
-## Deploy
+## Deploy to Render
 
-For deployment, configure `MONGODB_URI` (and optionally `MONGODB_DB`) to a reachable MongoDB database. Also configure `ADMIN_PASSWORD`, `UPI_ID`, `UPI_PAYEE_NAME`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, and `NODE_ENV=production`. Never expose the database publicly without appropriate network controls. Use HTTPS in production.
+This repository includes a Render Blueprint in `render.yaml`. Create a MongoDB Atlas cluster first, then create a database user and allow the Render service to connect in Atlas Network Access. A URI using `127.0.0.1` or `localhost` only works on the same machine as MongoDB and will not work from Render.
+
+In Render, set the Blueprint's `MONGODB_URI` to the Atlas connection string from **Connect → Drivers** and set `ADMIN_PASSWORD` to a unique password of at least 12 characters. The database name can be included in the URI or set as `MONGODB_DB=bhargavi_cloud`. Render supplies `PORT`; the server binds to it automatically.
+
+To view production data, connect MongoDB Compass to the same Atlas cluster URI. Keep database credentials private, use HTTPS, and allow only the network access required by your deployment.
+
+Optionally configure `UPI_ID` and `UPI_PAYEE_NAME` for UPI checkout, and all three of `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` for push alerts. Do not put database or VAPID secrets in `render.yaml`.
 
 UPI app payments are the only payment option. Update the menu, address, and delivery areas in `index.html` before going live.
 

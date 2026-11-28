@@ -10,8 +10,8 @@ const { MongoClient } = require("mongodb");
 const ROOT = __dirname;
 const MENU = Object.freeze({
   "butter-paneer": { name: "Butter Paneer Bowl", price: 289 },
-  "chicken-biryani-full": { name: "Chicken Biryani Full", price: 190 },
-  "chicken-biryani-mini": { name: "Chicken Biryani Mini", price: 120 },
+  "chicken-biryani-full": { name: "Chicken Biryani Full", price: 220 },
+  "chicken-biryani-mini": { name: "Chicken Biryani Mini", price: 160 },
   "egg-fried-rice": { name: "Egg Fried Rice", price: 149 },
   "dal-khichdi": { name: "Ghee Khichdi & Tadka", price: 229 },
   "masala-fries": { name: "Chatpata Masala Fries", price: 149 },
