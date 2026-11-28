@@ -5,7 +5,7 @@ const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
 const webPushReady = import("web-push");
-const mysql = require("mysql2/promise");
+const { MongoClient } = require("mongodb");
 
 const ROOT = __dirname;
 const MENU = Object.freeze({
@@ -209,7 +209,7 @@ function createApp({
   ordersFile = path.join(ROOT, "data", "orders.json"),
   availabilityFile = path.join(path.dirname(ordersFile), "menu-availability.json"),
   pushSubscriptionsFile = path.join(path.dirname(ordersFile), "push-subscriptions.json"),
-  databasePool = null,
+  mongoDb = null,
   pushPublicKey,
   pushPrivateKey,
   pushSubject,
@@ -261,112 +261,143 @@ function createApp({
   const sessions = new Map();
   const loginAttempts = new Map();
   const customerOrderLookupAttempts = new Map();
-  const databaseReady = databasePool
+  const collections = mongoDb ? {
+    orders: mongoDb.collection("orders"),
+    menuAvailability: mongoDb.collection("menu_availability"),
+    pushSubscriptions: mongoDb.collection("push_subscriptions"),
+    metadata: mongoDb.collection("app_metadata")
+  } : null;
+  const databaseReady = mongoDb
     ? (async () => {
-      const connection = await databasePool.getConnection();
-      try {
-        await connection.beginTransaction();
-        const [migrationRows] = await connection.execute(
-          "SELECT meta_value FROM app_metadata WHERE meta_key = ?",
-          ["json_storage_migration_v1"]
-        );
-        if (migrationRows.length > 0) {
-          await connection.commit();
-          return;
-        }
+      const migrationId = "json_storage_migration_v1";
+      await Promise.all([
+        collections.orders.createIndex({ code: 1 }, { unique: true }),
+        collections.menuAvailability.createIndex({ item_id: 1 }, { unique: true }),
+        collections.pushSubscriptions.createIndex({ endpoint_hash: 1 }, { unique: true })
+      ]);
+      const existingMigration = await collections.metadata.findOne({ _id: migrationId });
+      if (existingMigration && existingMigration.completedAt) return;
 
-        const readLegacyJson = async (file) => {
-          try {
-            return JSON.parse(await fs.readFile(file, "utf8"));
-          } catch (error) {
-            if (error.code === "ENOENT") return null;
-            throw error;
-          }
-        };
-        const legacyOrders = await readLegacyJson(ordersFile);
-        if (legacyOrders !== null && !Array.isArray(legacyOrders)) {
-          throw new Error("Existing orders file must contain a JSON array before MySQL migration.");
+      const readLegacyJson = async (file) => {
+        try {
+          return JSON.parse(await fs.readFile(file, "utf8"));
+        } catch (error) {
+          if (error.code === "ENOENT") return null;
+          throw error;
         }
-        const [orderCounts] = await connection.query("SELECT COUNT(*) AS count FROM orders");
-        if (orderCounts[0].count === 0 && Array.isArray(legacyOrders)) {
-          for (const order of legacyOrders) {
-            if (!order.code || !order.customer || !order.customer.phone) {
-              throw new Error("Cannot migrate an order without its code and customer phone.");
-            }
-            await connection.execute(
-              `INSERT INTO orders (order_code, customer_phone, status, payment_status, created_at, order_data)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-              [
-                order.code,
-                order.customer.phone,
-                order.status || "received",
-                order.paymentStatus || null,
-                order.createdAt || new Date().toISOString(),
-                JSON.stringify(order)
-              ]
-            );
-          }
-        }
-
-        const legacyAvailability = await readLegacyJson(availabilityFile);
-        if (legacyAvailability !== null &&
-            (!legacyAvailability || typeof legacyAvailability !== "object" || Array.isArray(legacyAvailability))) {
-          throw new Error("Existing menu availability file must contain a JSON object before MySQL migration.");
-        }
-        const [availabilityCounts] = await connection.query("SELECT COUNT(*) AS count FROM menu_availability");
-        if (availabilityCounts[0].count === 0 && legacyAvailability &&
-            typeof legacyAvailability === "object" && !Array.isArray(legacyAvailability)) {
-          if (legacyAvailability["chicken-biryani"] !== undefined &&
-              typeof legacyAvailability["chicken-biryani"] !== "boolean") {
-            throw new Error("Existing chicken-biryani availability must be true or false.");
-          }
-          for (const id of Object.keys(MENU)) {
-            if (legacyAvailability[id] !== undefined && typeof legacyAvailability[id] !== "boolean") {
-              throw new Error(`Existing availability for ${id} must be true or false.`);
-            }
-            const isLegacyBiryani = id === "chicken-biryani-full" || id === "chicken-biryani-mini";
-            const value = legacyAvailability[id] !== undefined
-              ? legacyAvailability[id]
-              : isLegacyBiryani && legacyAvailability["chicken-biryani"] === true;
-            await connection.execute(
-              "INSERT INTO menu_availability (item_id, available) VALUES (?, ?)",
-              [id, value === true]
-            );
-          }
-        }
-
-        const legacySubscriptions = await readLegacyJson(pushSubscriptionsFile);
-        if (legacySubscriptions !== null && !Array.isArray(legacySubscriptions)) {
-          throw new Error("Existing push subscriptions file must contain a JSON array before MySQL migration.");
-        }
-        const [subscriptionCounts] = await connection.query("SELECT COUNT(*) AS count FROM push_subscriptions");
-        if (subscriptionCounts[0].count === 0 && Array.isArray(legacySubscriptions)) {
-          for (const subscription of legacySubscriptions) {
-            const endpointHash = crypto.createHash("sha256").update(subscription.endpoint).digest("hex");
-            await connection.execute(
-              "INSERT INTO push_subscriptions (endpoint_hash, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)",
-              [endpointHash, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth]
-            );
-          }
-        }
-        await connection.execute(
-          "INSERT INTO app_metadata (meta_key, meta_value) VALUES (?, ?)",
-          ["json_storage_migration_v1", new Date().toISOString()]
-        );
-        await connection.commit();
-      } catch (error) {
-        await connection.rollback();
-        throw error;
-      } finally {
-        connection.release();
+      };
+      const legacyOrders = await readLegacyJson(ordersFile);
+      if (legacyOrders !== null && !Array.isArray(legacyOrders)) {
+        throw new Error("Existing orders file must contain a JSON array before MongoDB migration.");
       }
+      const legacyAvailability = await readLegacyJson(availabilityFile);
+      if (legacyAvailability !== null &&
+          (!legacyAvailability || typeof legacyAvailability !== "object" || Array.isArray(legacyAvailability))) {
+        throw new Error("Existing menu availability file must contain a JSON object before MongoDB migration.");
+      }
+      const legacySubscriptions = await readLegacyJson(pushSubscriptionsFile);
+      if (legacySubscriptions !== null && !Array.isArray(legacySubscriptions)) {
+        throw new Error("Existing push subscriptions file must contain a JSON array before MongoDB migration.");
+      }
+
+      let migration = existingMigration;
+      if (!migration) {
+        const [orderCount, availabilityCount, subscriptionCount] = await Promise.all([
+          collections.orders.countDocuments(),
+          collections.menuAvailability.countDocuments(),
+          collections.pushSubscriptions.countDocuments()
+        ]);
+        await collections.metadata.updateOne(
+          { _id: migrationId },
+          {
+            $setOnInsert: {
+              plan: {
+                orders: orderCount === 0 && Array.isArray(legacyOrders),
+                availability: availabilityCount === 0 && Boolean(legacyAvailability),
+                pushSubscriptions: subscriptionCount === 0 && Array.isArray(legacySubscriptions)
+              },
+              startedAt: new Date().toISOString()
+            }
+          },
+          { upsert: true }
+        );
+        migration = await collections.metadata.findOne({ _id: migrationId });
+      }
+      if (!migration || !migration.plan ||
+          typeof migration.plan.orders !== "boolean" ||
+          typeof migration.plan.availability !== "boolean" ||
+          typeof migration.plan.pushSubscriptions !== "boolean") {
+        throw new Error("MongoDB JSON migration state is invalid.");
+      }
+
+      if (migration.plan.orders && Array.isArray(legacyOrders) && legacyOrders.length > 0) {
+        for (const order of legacyOrders) {
+          if (!order.code || !order.customer || !order.customer.phone) {
+            throw new Error("Cannot migrate an order without its code and customer phone.");
+          }
+        }
+        await collections.orders.bulkWrite(legacyOrders.map((order) => ({
+          updateOne: {
+            filter: { code: order.code },
+            update: { $set: order },
+            upsert: true
+          }
+        })));
+      }
+
+      if (migration.plan.availability && legacyAvailability) {
+        if (legacyAvailability["chicken-biryani"] !== undefined &&
+            typeof legacyAvailability["chicken-biryani"] !== "boolean") {
+          throw new Error("Existing chicken-biryani availability must be true or false.");
+        }
+        const menuUpdates = Object.keys(MENU).map((id) => {
+          if (legacyAvailability[id] !== undefined && typeof legacyAvailability[id] !== "boolean") {
+            throw new Error(`Existing availability for ${id} must be true or false.`);
+          }
+          const isLegacyBiryani = id === "chicken-biryani-full" || id === "chicken-biryani-mini";
+          const value = legacyAvailability[id] !== undefined
+            ? legacyAvailability[id]
+            : isLegacyBiryani && legacyAvailability["chicken-biryani"] === true;
+          return {
+            updateOne: {
+              filter: { item_id: id },
+              update: { $set: { available: value === true } },
+              upsert: true
+            }
+          };
+        });
+        if (menuUpdates.length > 0) await collections.menuAvailability.bulkWrite(menuUpdates);
+      }
+
+      if (migration.plan.pushSubscriptions && Array.isArray(legacySubscriptions) && legacySubscriptions.length > 0) {
+        const subscriptionUpdates = legacySubscriptions.map((subscription) => {
+          const endpointHash = crypto.createHash("sha256").update(subscription.endpoint).digest("hex");
+          return {
+            updateOne: {
+              filter: { endpoint_hash: endpointHash },
+              update: {
+                $set: {
+                  endpoint: subscription.endpoint,
+                  keys: subscription.keys
+                }
+              },
+              upsert: true
+            }
+          };
+        });
+        await collections.pushSubscriptions.bulkWrite(subscriptionUpdates);
+      }
+      await collections.metadata.updateOne(
+        { _id: migrationId },
+        { $set: { completedAt: new Date().toISOString() } }
+      );
     })()
     : Promise.resolve();
 
-  const ordersReady = databasePool
-    ? databaseReady.then(() => databasePool.query("SELECT order_data FROM orders ORDER BY created_at DESC"))
-      .then(([rows]) => {
-        orders = rows.map((row) => typeof row.order_data === "string" ? JSON.parse(row.order_data) : row.order_data);
+  const ordersReady = mongoDb
+    ? databaseReady.then(() => collections.orders.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray())
+      .then((rows) => {
+        orders = rows;
       })
     : fs.readFile(ordersFile, "utf8")
       .then((contents) => {
@@ -378,12 +409,15 @@ function createApp({
         orders = [];
       });
 
-  const availabilityReady = databasePool
-    ? databaseReady.then(() => databasePool.query("SELECT item_id, available FROM menu_availability"))
-      .then(([rows]) => {
+  const availabilityReady = mongoDb
+    ? databaseReady.then(() => collections.menuAvailability.find(
+      {},
+      { projection: { _id: 0, item_id: 1, available: 1 } }
+    ).toArray())
+      .then((rows) => {
         availability = Object.fromEntries(Object.keys(MENU).map((id) => [id, false]));
         for (const row of rows) {
-          if (Object.hasOwn(availability, row.item_id)) availability[row.item_id] = Boolean(row.available);
+          if (Object.hasOwn(availability, row.item_id)) availability[row.item_id] = row.available === true;
         }
       })
     : fs.readFile(availabilityFile, "utf8")
@@ -413,13 +447,13 @@ function createApp({
         availability = Object.fromEntries(Object.keys(MENU).map((id) => [id, false]));
       });
 
-  const pushSubscriptionsReady = databasePool
-    ? databaseReady.then(() => databasePool.query("SELECT endpoint, p256dh, auth FROM push_subscriptions"))
-      .then(([rows]) => {
-        pushSubscriptions = rows.map((row) => ({
-          endpoint: row.endpoint,
-          keys: { p256dh: row.p256dh, auth: row.auth }
-        }));
+  const pushSubscriptionsReady = mongoDb
+    ? databaseReady.then(() => collections.pushSubscriptions.find(
+      {},
+      { projection: { _id: 0, endpoint: 1, keys: 1 } }
+    ).toArray())
+      .then((rows) => {
+        pushSubscriptions = rows;
       })
     : fs.readFile(pushSubscriptionsFile, "utf8")
       .then((contents) => {
@@ -433,9 +467,9 @@ function createApp({
         pushSubscriptions = [];
       });
 
-  if (databasePool) {
+  if (mongoDb) {
     Promise.all([ordersReady, availabilityReady, pushSubscriptionsReady]).catch((error) => {
-      console.error("Could not initialize MySQL storage:", error);
+      console.error("Could not initialize MongoDB storage:", error);
     });
   }
 
@@ -456,41 +490,34 @@ function createApp({
   }
 
   async function saveOrderToDatabase(order) {
-    await databasePool.execute(
-      `INSERT INTO orders (order_code, customer_phone, status, payment_status, created_at, order_data)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE customer_phone = VALUES(customer_phone), status = VALUES(status),
-       payment_status = VALUES(payment_status), created_at = VALUES(created_at), order_data = VALUES(order_data)`,
-      [
-        order.code,
-        order.customer.phone,
-        order.status,
-        order.paymentStatus || null,
-        order.createdAt,
-        JSON.stringify(order)
-      ]
+    await collections.orders.updateOne(
+      { code: order.code },
+      { $set: order },
+      { upsert: true }
     );
   }
 
   async function savePushSubscriptionsToDatabase(subscriptions) {
-    const connection = await databasePool.getConnection();
-    try {
-      await connection.beginTransaction();
-      await connection.query("DELETE FROM push_subscriptions");
-      for (const subscription of subscriptions) {
-        const endpointHash = crypto.createHash("sha256").update(subscription.endpoint).digest("hex");
-        await connection.execute(
-          "INSERT INTO push_subscriptions (endpoint_hash, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)",
-          [endpointHash, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth]
-        );
-      }
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
+    const endpointHashes = subscriptions.map((subscription) =>
+      crypto.createHash("sha256").update(subscription.endpoint).digest("hex")
+    );
+    if (subscriptions.length > 0) {
+      await collections.pushSubscriptions.bulkWrite(subscriptions.map((subscription, index) => ({
+        updateOne: {
+          filter: { endpoint_hash: endpointHashes[index] },
+          update: {
+            $set: {
+              endpoint: subscription.endpoint,
+              keys: subscription.keys
+            }
+          },
+          upsert: true
+        }
+      })));
     }
+    await collections.pushSubscriptions.deleteMany({
+      endpoint_hash: { $nin: endpointHashes }
+    });
   }
 
   function mutateOrders(mutation) {
@@ -501,7 +528,7 @@ function createApp({
       const changedOrder = result && result.order
         ? result.order
         : result && typeof result.code === "string" ? result : null;
-      if (databasePool) {
+      if (mongoDb) {
         if (changedOrder) await saveOrderToDatabase(changedOrder);
       } else {
         await saveJsonAtomically(ordersFile, updatedOrders);
@@ -521,7 +548,7 @@ function createApp({
         keys: { ...subscription.keys }
       }));
       const result = mutation(updatedSubscriptions);
-      if (databasePool) {
+      if (mongoDb) {
         await savePushSubscriptionsToDatabase(updatedSubscriptions);
       } else {
         await saveJsonAtomically(pushSubscriptionsFile, updatedSubscriptions);
@@ -811,10 +838,11 @@ function createApp({
         }
         const item = await mutateSettings(async () => {
           const next = { ...availability, [id]: body.available };
-          if (databasePool) {
-            await databasePool.execute(
-              "INSERT INTO menu_availability (item_id, available) VALUES (?, ?) ON DUPLICATE KEY UPDATE available = VALUES(available)",
-              [id, body.available]
+          if (mongoDb) {
+            await collections.menuAvailability.updateOne(
+              { item_id: id },
+              { $set: { available: body.available } },
+              { upsert: true }
             );
           } else {
             await saveJsonAtomically(availabilityFile, next);
@@ -897,46 +925,40 @@ function createApp({
 if (require.main === module) {
   require("dotenv").config();
   const port = Number(process.env.PORT) || 3000;
-  const hasMysqlSettings = Boolean(
-    process.env.MYSQL_HOST || process.env.MYSQL_DATABASE ||
-    process.env.MYSQL_USER || process.env.MYSQL_PASSWORD
-  );
-  if (hasMysqlSettings &&
-      (!process.env.MYSQL_HOST || !process.env.MYSQL_DATABASE || !process.env.MYSQL_USER)) {
-    throw new Error("Set MYSQL_HOST, MYSQL_DATABASE, and MYSQL_USER to enable MySQL storage.");
+  const mongoUri = process.env.MONGODB_URI;
+  if (!mongoUri) {
+    throw new Error("Set MONGODB_URI to connect the website to MongoDB.");
   }
-  const databasePool = hasMysqlSettings
-    ? mysql.createPool({
-      host: process.env.MYSQL_HOST,
-      port: Number(process.env.MYSQL_PORT) || 3306,
-      database: process.env.MYSQL_DATABASE,
-      user: process.env.MYSQL_USER,
-      password: process.env.MYSQL_PASSWORD || "",
-      waitForConnections: true,
-      connectionLimit: 10,
-      queueLimit: 0,
-      timezone: "Z"
-    })
-    : null;
-  const server = createApp({
-    adminPassword: process.env.ADMIN_PASSWORD,
-    upiId: process.env.UPI_ID,
-    upiPayeeName: process.env.UPI_PAYEE_NAME,
-    ordersFile: process.env.ORDERS_FILE ? path.resolve(process.env.ORDERS_FILE) : undefined,
-    pushPublicKey: process.env.VAPID_PUBLIC_KEY,
-    pushPrivateKey: process.env.VAPID_PRIVATE_KEY,
-    pushSubject: process.env.VAPID_SUBJECT,
-    databasePool,
-    secureCookies: process.env.NODE_ENV === "production"
-  });
-  if (databasePool) {
-    server.on("close", () => {
-      databasePool.end().catch((error) => console.error("Could not close the MySQL pool:", error));
+  const mongoClient = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 10000 });
+  mongoClient.connect().then(() => {
+    const mongoDb = mongoClient.db(process.env.MONGODB_DB || undefined);
+    const server = createApp({
+      adminPassword: process.env.ADMIN_PASSWORD,
+      upiId: process.env.UPI_ID,
+      upiPayeeName: process.env.UPI_PAYEE_NAME,
+      ordersFile: process.env.ORDERS_FILE ? path.resolve(process.env.ORDERS_FILE) : undefined,
+      pushPublicKey: process.env.VAPID_PUBLIC_KEY,
+      pushPrivateKey: process.env.VAPID_PRIVATE_KEY,
+      pushSubject: process.env.VAPID_SUBJECT,
+      mongoDb,
+      secureCookies: process.env.NODE_ENV === "production"
     });
-  }
-  server.listen(port, "0.0.0.0", () => {
-    console.log(`Cloud kitchen site listening on port ${port}`);
-    console.log(`Owner dashboard: http://localhost:${port}/admin`);
+    server.on("close", () => {
+      mongoClient.close().catch((error) => console.error("Could not close the MongoDB client:", error.message));
+    });
+    server.on("error", (error) => {
+      console.error(`Could not listen on port ${port}:`, error.message);
+      mongoClient.close().catch((closeError) => console.error("Could not close the MongoDB client:", closeError.message));
+      process.exitCode = 1;
+    });
+    server.listen(port, "0.0.0.0", () => {
+      console.log(`Cloud kitchen site listening on port ${port}`);
+      console.log(`Owner dashboard: http://localhost:${port}/admin`);
+    });
+  }).catch((error) => {
+    console.error("Could not connect to MongoDB:", error.message);
+    mongoClient.close().catch((closeError) => console.error("Could not close the MongoDB client:", closeError.message));
+    process.exitCode = 1;
   });
 }
 

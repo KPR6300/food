@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "dotenv": "^18.0.10",
-    "mysql2": "^3.24.6",
+    "mongodb": "^7.9.1",
     "web-push": "^4.0.0"
   }
 }
