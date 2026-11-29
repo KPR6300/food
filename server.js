@@ -5,6 +5,7 @@ const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
 const webPushReady = import("web-push");
+const mysql = require("mysql2/promise");
 
 const ROOT = __dirname;
 const MENU = Object.freeze({
@@ -227,6 +228,49 @@ function parseCookies(header = "") {
   }).filter(([key]) => key));
 }
 
+function normalizeAvailability(saved) {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+    throw new Error("Menu availability must contain a JSON object.");
+  }
+  if (saved["chicken-biryani"] !== undefined && typeof saved["chicken-biryani"] !== "boolean") {
+    throw new Error("Availability for chicken-biryani must be true or false.");
+  }
+  return Object.fromEntries(Object.keys(MENU).map((id) => {
+    if (saved[id] !== undefined && typeof saved[id] !== "boolean") {
+      throw new Error(`Availability for ${id} must be true or false.`);
+    }
+    const isBiryani = id === "chicken-biryani-full" || id === "chicken-biryani-mini";
+    if (saved[id] !== undefined) return [id, saved[id]];
+    if (isBiryani && saved["chicken-biryani"] !== undefined) {
+      return [id, saved["chicken-biryani"]];
+    }
+    return [id, false];
+  }));
+}
+
+function normalizeDiscounts(saved) {
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+    throw new Error("Discount settings must contain a JSON object.");
+  }
+  const enabled = Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]));
+  for (const [id, value] of Object.entries(saved)) {
+    if (!Object.hasOwn(enabled, id) || typeof value !== "boolean") {
+      throw new Error(`Discount setting for ${id} is invalid.`);
+    }
+    enabled[id] = value;
+  }
+  return enabled;
+}
+
+async function readOptionalJson(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 function isValidPushSubject(subject) {
   try {
     const parsed = new URL(subject);
@@ -249,7 +293,8 @@ function createApp({
   pushPublicKey,
   pushPrivateKey,
   pushSubject,
-  secureCookies = false
+  secureCookies = false,
+  databasePool = null
 } = {}) {
   if (typeof adminPassword !== "string" || adminPassword.length < 12) {
     throw new Error("Set ADMIN_PASSWORD to a password with at least 12 characters.");
@@ -299,72 +344,123 @@ function createApp({
   const sessions = new Map();
   const loginAttempts = new Map();
   const customerOrderLookupAttempts = new Map();
-  const ordersReady = fs.readFile(ordersFile, "utf8")
-    .then((contents) => {
-      orders = JSON.parse(contents);
+  async function initializeDatabaseStorage() {
+    const savedOrders = await readOptionalJson(ordersFile);
+    const savedAvailability = await readOptionalJson(availabilityFile);
+    const savedDiscounts = await readOptionalJson(discountsFile);
+    const savedSubscriptions = await readOptionalJson(pushSubscriptionsFile);
+    if (savedOrders !== undefined && !Array.isArray(savedOrders)) {
+      throw new Error("Order database must contain a JSON array.");
+    }
+    if (savedSubscriptions !== undefined && !Array.isArray(savedSubscriptions)) {
+      throw new Error("Push subscriptions database must contain a JSON array.");
+    }
+    const connection = await databasePool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [migrations] = await connection.execute(
+        "SELECT meta_value FROM app_metadata WHERE meta_key = ?",
+        ["json_to_mysql_v1"]
+      );
+      if (migrations.length === 0) {
+        if (savedOrders) {
+          for (const order of savedOrders) {
+            await connection.execute(
+              "INSERT INTO orders (code, created_at, order_data) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE created_at = VALUES(created_at), order_data = VALUES(order_data)",
+              [order.code, order.createdAt, JSON.stringify(order)]
+            );
+          }
+        }
+        if (savedAvailability !== undefined) {
+          const normalized = normalizeAvailability(savedAvailability);
+          for (const [itemId, available] of Object.entries(normalized)) {
+            await connection.execute(
+              "INSERT INTO menu_availability (item_id, available) VALUES (?, ?) ON DUPLICATE KEY UPDATE available = VALUES(available)",
+              [itemId, available]
+            );
+          }
+        }
+        if (savedDiscounts !== undefined) {
+          const normalized = normalizeDiscounts(savedDiscounts);
+          for (const [discountId, enabled] of Object.entries(normalized)) {
+            await connection.execute(
+              "INSERT INTO discounts (discount_id, enabled) VALUES (?, ?) ON DUPLICATE KEY UPDATE enabled = VALUES(enabled)",
+              [discountId, enabled]
+            );
+          }
+        }
+        if (savedSubscriptions) {
+          for (const subscription of savedSubscriptions) {
+            const endpointHash = crypto.createHash("sha256").update(subscription.endpoint).digest("hex");
+            await connection.execute(
+              "INSERT INTO push_subscriptions (endpoint_hash, subscription_data) VALUES (?, ?) ON DUPLICATE KEY UPDATE subscription_data = VALUES(subscription_data)",
+              [endpointHash, JSON.stringify(subscription)]
+            );
+          }
+        }
+        await connection.execute(
+          "INSERT INTO app_metadata (meta_key, meta_value) VALUES (?, ?)",
+          ["json_to_mysql_v1", "completed"]
+        );
+      }
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  const databaseReady = databasePool ? initializeDatabaseStorage() : Promise.resolve();
+  const ordersReady = databasePool
+    ? databaseReady.then(async () => {
+      const [rows] = await databasePool.execute("SELECT order_data FROM orders ORDER BY created_at DESC");
+      orders = rows.map((row) => typeof row.order_data === "string" ? JSON.parse(row.order_data) : row.order_data);
+    })
+    : readOptionalJson(ordersFile).then((saved) => {
+      orders = saved === undefined ? [] : saved;
       if (!Array.isArray(orders)) throw new Error("Order database must contain a JSON array.");
-    })
-    .catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      orders = [];
     });
-
-  const availabilityReady = fs.readFile(availabilityFile, "utf8")
-    .then((contents) => {
-      const saved = JSON.parse(contents);
-      if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
-        throw new Error("Menu availability must contain a JSON object.");
-      }
-      if (saved["chicken-biryani"] !== undefined && typeof saved["chicken-biryani"] !== "boolean") {
-        throw new Error("Availability for chicken-biryani must be true or false.");
-      }
-      const legacyBiryaniAvailable = saved["chicken-biryani"] === true;
-      availability = Object.fromEntries(Object.keys(MENU).map((id) => {
-        if (saved[id] !== undefined && typeof saved[id] !== "boolean") {
-          throw new Error(`Availability for ${id} must be true or false.`);
-        }
-        const wasLegacyBiryani = id === "chicken-biryani-full" || id === "chicken-biryani-mini";
-        if (saved[id] !== undefined) return [id, saved[id]];
-        if (wasLegacyBiryani && saved["chicken-biryani"] !== undefined) {
-          return [id, legacyBiryaniAvailable];
-        }
-        return [id, false];
-      }));
-      })
-    .catch((error) => {
-      if (error.code !== "ENOENT") throw error;
+  const availabilityReady = databasePool
+    ? databaseReady.then(async () => {
+      const [rows] = await databasePool.execute("SELECT item_id, available FROM menu_availability");
       availability = Object.fromEntries(Object.keys(MENU).map((id) => [id, false]));
-    });
-
-  const discountsReady = fs.readFile(discountsFile, "utf8")
-    .then((contents) => {
-      const saved = JSON.parse(contents);
-      if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
-        throw new Error("Discount settings must contain a JSON object.");
-      }
-      enabledDiscounts = Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]));
-      for (const [id, enabled] of Object.entries(saved)) {
-        if (!Object.hasOwn(enabledDiscounts, id) || typeof enabled !== "boolean") {
-          throw new Error(`Discount setting for ${id} is invalid.`);
-        }
-        enabledDiscounts[id] = enabled;
+      for (const row of rows) {
+        if (Object.hasOwn(availability, row.item_id)) availability[row.item_id] = Boolean(row.available);
       }
     })
-    .catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      enabledDiscounts = Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]));
+    : readOptionalJson(availabilityFile).then((saved) => {
+      availability = saved === undefined
+        ? Object.fromEntries(Object.keys(MENU).map((id) => [id, false]))
+        : normalizeAvailability(saved);
     });
-
-  const pushSubscriptionsReady = fs.readFile(pushSubscriptionsFile, "utf8")
-    .then((contents) => {
-      pushSubscriptions = JSON.parse(contents);
+  const discountsReady = databasePool
+    ? databaseReady.then(async () => {
+      const [rows] = await databasePool.execute("SELECT discount_id, enabled FROM discounts");
+      enabledDiscounts = Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]));
+      for (const row of rows) {
+        if (Object.hasOwn(enabledDiscounts, row.discount_id)) {
+          enabledDiscounts[row.discount_id] = Boolean(row.enabled);
+        }
+      }
+    })
+    : readOptionalJson(discountsFile).then((saved) => {
+      enabledDiscounts = saved === undefined
+        ? Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]))
+        : normalizeDiscounts(saved);
+    });
+  const pushSubscriptionsReady = databasePool
+    ? databaseReady.then(async () => {
+      const [rows] = await databasePool.execute("SELECT subscription_data FROM push_subscriptions");
+      pushSubscriptions = rows.map((row) =>
+        typeof row.subscription_data === "string" ? JSON.parse(row.subscription_data) : row.subscription_data);
+    })
+    : readOptionalJson(pushSubscriptionsFile).then((saved) => {
+      pushSubscriptions = saved === undefined ? [] : saved;
       if (!Array.isArray(pushSubscriptions)) {
         throw new Error("Push subscriptions database must contain a JSON array.");
       }
-    })
-    .catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      pushSubscriptions = [];
     });
 
   function mutateSettings(mutation) {
@@ -381,7 +477,26 @@ function createApp({
       await discountsReady;
       const next = { ...enabledDiscounts };
       const result = mutation(next);
-      await saveJsonAtomically(discountsFile, next);
+      if (databasePool) {
+        const connection = await databasePool.getConnection();
+        try {
+          await connection.beginTransaction();
+          for (const [discountId, enabled] of Object.entries(next)) {
+            await connection.execute(
+              "INSERT INTO discounts (discount_id, enabled) VALUES (?, ?) ON DUPLICATE KEY UPDATE enabled = VALUES(enabled)",
+              [discountId, enabled]
+            );
+          }
+          await connection.commit();
+        } catch (error) {
+          await connection.rollback();
+          throw error;
+        } finally {
+          connection.release();
+        }
+      } else {
+        await saveJsonAtomically(discountsFile, next);
+      }
       enabledDiscounts = next;
       return result;
     });
@@ -401,7 +516,17 @@ function createApp({
       await ordersReady;
       const updatedOrders = structuredClone(orders);
       const result = mutation(updatedOrders);
-      await saveJsonAtomically(ordersFile, updatedOrders);
+      if (databasePool) {
+        const order = result && (result.order || (typeof result.code === "string" ? result : null));
+        if (order) {
+          await databasePool.execute(
+            "INSERT INTO orders (code, created_at, order_data) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE created_at = VALUES(created_at), order_data = VALUES(order_data)",
+            [order.code, order.createdAt, JSON.stringify(order)]
+          );
+        }
+      } else {
+        await saveJsonAtomically(ordersFile, updatedOrders);
+      }
       orders = updatedOrders;
       return result;
     });
@@ -417,7 +542,28 @@ function createApp({
         keys: { ...subscription.keys }
       }));
       const result = mutation(updatedSubscriptions);
-      await saveJsonAtomically(pushSubscriptionsFile, updatedSubscriptions);
+      if (databasePool) {
+        const connection = await databasePool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await connection.execute("DELETE FROM push_subscriptions");
+          for (const subscription of updatedSubscriptions) {
+            const endpointHash = crypto.createHash("sha256").update(subscription.endpoint).digest("hex");
+            await connection.execute(
+              "INSERT INTO push_subscriptions (endpoint_hash, subscription_data) VALUES (?, ?)",
+              [endpointHash, JSON.stringify(subscription)]
+            );
+          }
+          await connection.commit();
+        } catch (error) {
+          await connection.rollback();
+          throw error;
+        } finally {
+          connection.release();
+        }
+      } else {
+        await saveJsonAtomically(pushSubscriptionsFile, updatedSubscriptions);
+      }
       pushSubscriptions = updatedSubscriptions;
       return result;
     });
@@ -467,7 +613,7 @@ function createApp({
     return true;
   }
 
-  return http.createServer(async (request, response) => {
+  const server = http.createServer(async (request, response) => {
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     response.setHeader("X-Frame-Options", "DENY");
@@ -738,7 +884,14 @@ function createApp({
         }
         const item = await mutateSettings(async () => {
           const next = { ...availability, [id]: body.available };
-          await saveJsonAtomically(availabilityFile, next);
+          if (databasePool) {
+            await databasePool.execute(
+              "INSERT INTO menu_availability (item_id, available) VALUES (?, ?) ON DUPLICATE KEY UPDATE available = VALUES(available)",
+              [id, body.available]
+            );
+          } else {
+            await saveJsonAtomically(availabilityFile, next);
+          }
           availability = next;
           return { id, available: next[id] };
         });
@@ -812,11 +965,41 @@ function createApp({
       return sendJson(response, status, { error: status >= 500 ? "The kitchen server had a problem. Please try again." : error.message });
     }
   });
+  server.storageReady = Promise.all([
+    ordersReady,
+    availabilityReady,
+    discountsReady,
+    pushSubscriptionsReady
+  ]);
+  return server;
 }
 
 if (require.main === module) {
   require("dotenv").config();
   const port = Number(process.env.PORT) || 3000;
+  const mysqlVariables = ["MYSQL_HOST", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD"];
+  const hasMysqlConfiguration = mysqlVariables.some((key) => Boolean(process.env[key]));
+  const missingMysqlVariables = mysqlVariables.filter((key) => !process.env[key]);
+  if (hasMysqlConfiguration && missingMysqlVariables.length > 0) {
+    throw new Error(`Set all MySQL variables before starting the server: ${missingMysqlVariables.join(", ")}.`);
+  }
+  const mysqlPort = process.env.MYSQL_PORT ? Number(process.env.MYSQL_PORT) : 3306;
+  if (!Number.isInteger(mysqlPort) || mysqlPort < 1 || mysqlPort > 65535) {
+    throw new Error("MYSQL_PORT must be a valid TCP port.");
+  }
+  const databasePool = hasMysqlConfiguration
+    ? mysql.createPool({
+      host: process.env.MYSQL_HOST,
+      port: mysqlPort,
+      database: process.env.MYSQL_DATABASE,
+      user: process.env.MYSQL_USER,
+      password: process.env.MYSQL_PASSWORD,
+      waitForConnections: true,
+      connectionLimit: 10,
+      queueLimit: 0,
+      charset: "utf8mb4"
+    })
+    : null;
   const server = createApp({
     adminPassword: process.env.ADMIN_PASSWORD,
     upiId: process.env.UPI_ID,
@@ -825,15 +1008,24 @@ if (require.main === module) {
     pushPublicKey: process.env.VAPID_PUBLIC_KEY,
     pushPrivateKey: process.env.VAPID_PRIVATE_KEY,
     pushSubject: process.env.VAPID_SUBJECT,
-    secureCookies: process.env.NODE_ENV === "production"
+    secureCookies: process.env.NODE_ENV === "production",
+    databasePool
   });
   server.on("error", (error) => {
     console.error(`Could not listen on port ${port}:`, error.message);
     process.exitCode = 1;
   });
-  server.listen(port, "0.0.0.0", () => {
-    console.log(`Cloud kitchen site listening on port ${port}`);
-    console.log(`Owner dashboard: http://localhost:${port}/admin`);
+  server.storageReady.then(() => {
+    server.listen(port, "0.0.0.0", () => {
+      console.log(`Cloud kitchen site listening on port ${port}`);
+      console.log(`Owner dashboard: http://localhost:${port}/admin`);
+    });
+  }).catch((error) => {
+    console.error("Could not initialize website storage:", error.message);
+    if (databasePool) databasePool.end().catch((closeError) => {
+      console.error("Could not close the MySQL connection pool:", closeError.message);
+    });
+    process.exitCode = 1;
   });
 }
 

@@ -8,11 +8,161 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { createApp } = require("./server");
 
+function createMemoryMysqlPool() {
+  const tables = {
+    metadata: new Map(),
+    orders: new Map(),
+    availability: new Map(),
+    discounts: new Map(),
+    subscriptions: new Map()
+  };
+  async function execute(sql, values = []) {
+    if (sql.startsWith("SELECT meta_value")) {
+      const value = tables.metadata.get(values[0]);
+      return [[...(value === undefined ? [] : [{ meta_value: value }])]];
+    }
+    if (sql.startsWith("SELECT order_data")) {
+      return [[...tables.orders.values()].map(({ order_data }) => ({ order_data }))];
+    }
+    if (sql.startsWith("SELECT item_id")) {
+      return [[...tables.availability.entries()].map(([item_id, available]) => ({ item_id, available }))];
+    }
+    if (sql.startsWith("SELECT discount_id")) {
+      return [[...tables.discounts.entries()].map(([discount_id, enabled]) => ({ discount_id, enabled }))];
+    }
+    if (sql.startsWith("SELECT subscription_data")) {
+      return [[...tables.subscriptions.values()].map((subscription_data) => ({ subscription_data }))];
+    }
+    if (sql.startsWith("INSERT INTO app_metadata")) {
+      tables.metadata.set(values[0], values[1]);
+    } else if (sql.startsWith("INSERT INTO orders")) {
+      tables.orders.set(values[0], { order_data: JSON.parse(values[2]) });
+    } else if (sql.startsWith("INSERT INTO menu_availability")) {
+      tables.availability.set(values[0], Boolean(values[1]));
+    } else if (sql.startsWith("INSERT INTO discounts")) {
+      tables.discounts.set(values[0], Boolean(values[1]));
+    } else if (sql.startsWith("INSERT INTO push_subscriptions")) {
+      tables.subscriptions.set(values[0], JSON.parse(values[1]));
+    } else if (sql.startsWith("DELETE FROM push_subscriptions")) {
+      tables.subscriptions.clear();
+    }
+    return [{ affectedRows: 1 }];
+  }
+  return {
+    execute,
+    async getConnection() {
+      return {
+        execute,
+        async beginTransaction() {},
+        async commit() {},
+        async rollback() {},
+        release() {}
+      };
+    }
+  };
+}
+
 test("owner dashboard inline script is valid JavaScript", async () => {
   const html = await fs.readFile(path.join(__dirname, "admin.html"), "utf8");
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   assert.equal(scripts.length, 1);
   assert.doesNotThrow(() => new vm.Script(scripts[0][1]));
+});
+
+test("MySQL storage imports JSON data once and persists owner availability", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloud-kitchen-mysql-"));
+  const ordersFile = path.join(directory, "orders.json");
+  const availabilityFile = path.join(directory, "menu-availability.json");
+  const discountsFile = path.join(directory, "discounts.json");
+  await fs.writeFile(ordersFile, JSON.stringify([{
+    code: "ABCDE12345",
+    createdAt: "2025-01-01T00:00:00.000Z",
+    customer: { name: "A Customer", phone: "9876543210" },
+    items: [],
+    total: 0,
+    status: "received"
+  }]));
+  await fs.writeFile(availabilityFile, JSON.stringify({ "chicken-biryani": true }));
+  await fs.writeFile(discountsFile, JSON.stringify({ "biryani-50": true }));
+  const databasePool = createMemoryMysqlPool();
+  const options = {
+    adminPassword: "a-unique-test-password",
+    ordersFile,
+    availabilityFile,
+    discountsFile,
+    databasePool
+  };
+  let server = createApp(options);
+  await server.storageReady;
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(async () => {
+    if (server.listening) {
+      await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  let response = await fetch(`http://127.0.0.1:${server.address().port}/api/menu`);
+  let menu = await response.json();
+  assert.equal(menu.items.find((item) => item.id === "chicken-biryani-full").available, true);
+  assert.deepEqual(menu.activeDiscounts.map((discount) => discount.id), ["biryani-50"]);
+
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: options.adminPassword })
+  });
+  const cookie = response.headers.get("set-cookie").split(";")[0];
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      customer: {
+        name: "A Customer",
+        phone: "9876543210",
+        address: "12 Example Road, Bengaluru",
+        paymentMethod: "cash_on_delivery"
+      },
+      items: [{ id: "chicken-biryani-full", quantity: 1 }]
+    })
+  });
+  const createdOrder = await response.json();
+  assert.equal(response.status, 201);
+  assert.equal(createdOrder.order.total, 110);
+
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/menu/chicken-biryani-full/availability`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ available: false })
+  });
+  assert.equal(response.status, 200);
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/discounts/biryani-50`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ enabled: false })
+  });
+  assert.equal(response.status, 200);
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+
+  server = createApp(options);
+  await server.storageReady;
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/menu`);
+  menu = await response.json();
+  assert.equal(menu.items.find((item) => item.id === "chicken-biryani-full").available, false);
+  assert.deepEqual(menu.activeDiscounts, []);
+
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: options.adminPassword })
+  });
+  const nextCookie = response.headers.get("set-cookie").split(";")[0];
+  response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/orders`, {
+    headers: { Cookie: nextCookie }
+  });
+  const orders = await response.json();
+  assert.deepEqual(new Set(orders.orders.map((order) => order.code)), new Set(["ABCDE12345", createdOrder.order.code]));
 });
 
 test("customer page inline script is valid JavaScript", async () => {
