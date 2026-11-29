@@ -529,3 +529,153 @@ test("saved chicken biryani availability carries over to its full and mini menu 
   assert.equal(availability["chicken-biryani-mini"], true);
   assert.equal(availability["egg-fried-rice"], false);
 });
+
+test("owner can toggle biryani discounts and checkout applies the best eligible offer", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloud-kitchen-discounts-"));
+  const ordersFile = path.join(directory, "orders.json");
+  const availabilityFile = path.join(directory, "menu-availability.json");
+  const discountsFile = path.join(directory, "discounts.json");
+  await fs.writeFile(availabilityFile, JSON.stringify({
+    "butter-paneer": true,
+    "chicken-biryani-full": true,
+    "chicken-biryani-mini": true
+  }));
+  let server = createApp({
+    adminPassword: "a-unique-test-password",
+    ordersFile,
+    availabilityFile,
+    discountsFile
+  });
+  const startServer = async () => new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const closeServer = async () => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+  await startServer();
+  context.after(async () => {
+    await closeServer();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  let baseUrl = `http://127.0.0.1:${server.address().port}`;
+  let menu = await fetch(`${baseUrl}/api/menu`);
+  assert.deepEqual((await menu.json()).activeDiscounts, []);
+  const unauthorized = await fetch(`${baseUrl}/api/admin/discounts`);
+  assert.equal(unauthorized.status, 401);
+
+  const login = await fetch(`${baseUrl}/api/admin/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: "a-unique-test-password" })
+  });
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const adminOptions = { headers: { Cookie: cookie, "Content-Type": "application/json" } };
+  const discountList = await fetch(`${baseUrl}/api/admin/discounts`, { headers: { Cookie: cookie } });
+  const discounts = (await discountList.json()).discounts;
+  assert.deepEqual(discounts.map((discount) => discount.label), [
+    "Buy 4 biryanis, get ₹100 off",
+    "30% off on biryani",
+    "40% off on biryani",
+    "50% off on biryani"
+  ]);
+  assert.ok(discounts.every((discount) => discount.enabled === false));
+
+  const toggleDiscount = async (id, enabled) => fetch(`${baseUrl}/api/admin/discounts/${id}`, {
+    method: "PATCH",
+    ...adminOptions,
+    body: JSON.stringify({ enabled })
+  });
+  assert.equal((await toggleDiscount("unknown-offer", true)).status, 404);
+  assert.equal((await fetch(`${baseUrl}/api/admin/discounts/biryani-30`, {
+    method: "PATCH",
+    ...adminOptions,
+    body: JSON.stringify({ enabled: "yes" })
+  })).status, 400);
+  assert.equal((await toggleDiscount("buy-4-get-100", true)).status, 200);
+
+  const customer = {
+    name: "A Customer",
+    phone: "9876543210",
+    address: "12 Example Road, Bengaluru",
+    paymentMethod: "cash_on_delivery"
+  };
+  const placeOrder = async (items, extra = {}) => {
+    const response = await fetch(`${baseUrl}/api/orders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customer, items, ...extra })
+    });
+    assert.equal(response.status, 201);
+    return (await response.json()).order;
+  };
+
+  const ineligibleBuyFour = await placeOrder([
+    { id: "chicken-biryani-full", quantity: 3 },
+    { id: "butter-paneer", quantity: 1 }
+  ]);
+  assert.equal(ineligibleBuyFour.subtotal, 949);
+  assert.equal(ineligibleBuyFour.discount, null);
+  assert.equal(ineligibleBuyFour.total, 949);
+
+  const fixedDiscountOrder = await placeOrder([
+    { id: "chicken-biryani-full", quantity: 4, price: 1 },
+    { id: "butter-paneer", quantity: 1 }
+  ], { discount: { id: "biryani-50", amount: 999999 } });
+  assert.equal(fixedDiscountOrder.subtotal, 1169);
+  assert.deepEqual(fixedDiscountOrder.discount, {
+    id: "buy-4-get-100",
+    label: "Buy 4 biryanis, get ₹100 off",
+    amount: 100
+  });
+  assert.equal(fixedDiscountOrder.total, 1069);
+
+  const enablePercent = async (id) => {
+    const response = await toggleDiscount(id, true);
+    assert.equal(response.status, 200);
+  };
+  const oneFullBiryaniAndPaneer = [
+    { id: "chicken-biryani-full", quantity: 1 },
+    { id: "butter-paneer", quantity: 1 }
+  ];
+  await enablePercent("biryani-30");
+  const thirtyPercentOrder = await placeOrder(oneFullBiryaniAndPaneer);
+  assert.equal(thirtyPercentOrder.discount.amount, 66);
+  assert.equal(thirtyPercentOrder.total, 443);
+  await enablePercent("biryani-40");
+  const fortyPercentOrder = await placeOrder(oneFullBiryaniAndPaneer);
+  assert.equal(fortyPercentOrder.discount.amount, 88);
+  assert.equal(fortyPercentOrder.total, 421);
+  await enablePercent("biryani-50");
+  const fiftyPercentOrder = await placeOrder(oneFullBiryaniAndPaneer);
+  assert.equal(fiftyPercentOrder.discount.id, "biryani-50");
+  assert.equal(fiftyPercentOrder.discount.amount, 110);
+  assert.equal(fiftyPercentOrder.total, 399);
+  const bestEligibleOrder = await placeOrder([
+    { id: "chicken-biryani-full", quantity: 4 },
+    { id: "butter-paneer", quantity: 1 }
+  ]);
+  assert.equal(bestEligibleOrder.subtotal, 1169);
+  assert.equal(bestEligibleOrder.discount.id, "biryani-50");
+  assert.equal(bestEligibleOrder.discount.amount, 440);
+  assert.equal(bestEligibleOrder.total, 729);
+  assert.equal((await toggleDiscount("biryani-50", false)).status, 200);
+  const afterDisableOrder = await placeOrder(oneFullBiryaniAndPaneer);
+  assert.equal(afterDisableOrder.discount.id, "biryani-40");
+  assert.equal(afterDisableOrder.total, 421);
+
+  menu = await fetch(`${baseUrl}/api/menu`);
+  assert.equal((await menu.json()).activeDiscounts.length, 3);
+  const savedOrders = JSON.parse(await fs.readFile(ordersFile, "utf8"));
+  assert.equal(savedOrders.find((order) => order.code === bestEligibleOrder.code).discount.id, "biryani-50");
+
+  await closeServer();
+  server = createApp({
+    adminPassword: "a-unique-test-password",
+    ordersFile,
+    availabilityFile,
+    discountsFile
+  });
+  await startServer();
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  menu = await fetch(`${baseUrl}/api/menu`);
+  assert.equal((await menu.json()).activeDiscounts.length, 3);
+});

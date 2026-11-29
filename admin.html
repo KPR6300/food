@@ -96,6 +96,11 @@
           <p class="notice" id="payment-config-warning" role="status" hidden></p>
           <div class="menu-toggles" id="menu-items"></div>
         </section>
+        <section class="settings-card" aria-labelledby="discount-settings-title">
+          <h2 id="discount-settings-title">Biryani discounts</h2>
+          <p>Buy four biryanis to get ₹100 off the whole order. Percentage offers apply to the biryani subtotal. If multiple offers are enabled, only the best eligible discount is applied.</p>
+          <div class="menu-toggles" id="discount-items"></div>
+        </section>
       </div>
       <div class="dashboard-heading">
         <h2>Recent orders</h2>
@@ -123,6 +128,7 @@
     const dashboardView = document.getElementById("dashboard-view");
     const ordersContainer = document.getElementById("orders");
     const menuContainer = document.getElementById("menu-items");
+    const discountContainer = document.getElementById("discount-items");
     const orderSoundButton = document.getElementById("order-sound-button");
     const orderSoundDisableButton = document.getElementById("order-sound-disable-button");
     const orderSoundStatus = document.getElementById("order-sound-status");
@@ -304,6 +310,12 @@
         items.className = "items";
         items.textContent = order.items.map((item) => `${item.quantity} × ${item.name} — ₹${item.price * item.quantity}`).join(" · ");
         itemList.append(itemsTitle, items);
+        if (order.discount && order.discount.amount > 0) {
+          const discount = document.createElement("p");
+          discount.className = "items";
+          discount.textContent = `${order.discount.label}: −₹${order.discount.amount}`;
+          itemList.append(discount);
+        }
         content.append(customer, itemList);
 
         const footer = document.createElement("div");
@@ -413,8 +425,48 @@
       }
     }
 
+    async function loadDiscounts() {
+      const data = await api("/api/admin/discounts");
+      discountContainer.replaceChildren();
+      for (const discount of data.discounts) {
+        const label = document.createElement("label");
+        label.className = "menu-toggle";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = discount.enabled;
+        checkbox.setAttribute("aria-label", `${discount.label} enabled`);
+        const description = document.createElement("span");
+        const name = document.createElement("strong");
+        name.textContent = discount.label;
+        const state = document.createElement("small");
+        state.textContent = discount.enabled ? "Enabled" : "Disabled";
+        description.append(name, state);
+        label.append(checkbox, description);
+        checkbox.addEventListener("change", async () => {
+          const enabled = checkbox.checked;
+          checkbox.disabled = true;
+          state.textContent = "Saving…";
+          document.getElementById("dashboard-error").textContent = "";
+          try {
+            await api(`/api/admin/discounts/${encodeURIComponent(discount.id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ enabled })
+            });
+            state.textContent = enabled ? "Enabled" : "Disabled";
+          } catch (error) {
+            checkbox.checked = !enabled;
+            state.textContent = checkbox.checked ? "Enabled" : "Disabled";
+            document.getElementById("dashboard-error").textContent = error.message;
+          } finally {
+            checkbox.disabled = false;
+          }
+        });
+        discountContainer.append(label);
+      }
+    }
+
     async function loadDashboard() {
-      await Promise.all([loadOrders(), loadMenu(), updatePushStatus()]);
+      await Promise.all([loadOrders(), loadMenu(), loadDiscounts(), updatePushStatus()]);
       document.getElementById("dashboard-error").textContent = "";
     }
 

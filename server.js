@@ -17,6 +17,18 @@ const MENU = Object.freeze({
   "chocolate-cake": { name: "Chocolate Cake Slice", price: 99 },
   "mango-lassi": { name: "Mango Lassi", price: 119 }
 });
+const DISCOUNT_OFFERS = Object.freeze([
+  Object.freeze({
+    id: "buy-4-get-100",
+    label: "Buy 4 biryanis, get ₹100 off",
+    type: "fixed-order",
+    amount: 100,
+    minimumBiryaniQuantity: 4
+  }),
+  Object.freeze({ id: "biryani-30", label: "30% off on biryani", type: "biryani-percentage", percentage: 30 }),
+  Object.freeze({ id: "biryani-40", label: "40% off on biryani", type: "biryani-percentage", percentage: 40 }),
+  Object.freeze({ id: "biryani-50", label: "50% off on biryani", type: "biryani-percentage", percentage: 50 })
+]);
 const ORDER_STATUSES = Object.freeze({
   received: "Order received",
   confirmed: "Confirmed",
@@ -100,7 +112,28 @@ async function readJsonBody(request, maximumBytes = 20_000) {
   }
 }
 
-function validateOrder(body, availability, paymentAvailable) {
+function getBestDiscount(items, subtotal, enabledDiscounts) {
+  const biryaniItems = items.filter((item) => item.id.startsWith("chicken-biryani-"));
+  const biryaniQuantity = biryaniItems.reduce((sum, item) => sum + item.quantity, 0);
+  const biryaniSubtotal = biryaniItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  let bestDiscount = null;
+  for (const offer of DISCOUNT_OFFERS) {
+    if (enabledDiscounts[offer.id] !== true) continue;
+    let amount = 0;
+    if (offer.type === "fixed-order" && biryaniQuantity >= offer.minimumBiryaniQuantity) {
+      amount = offer.amount;
+    } else if (offer.type === "biryani-percentage" && biryaniSubtotal > 0) {
+      amount = Math.round(biryaniSubtotal * offer.percentage / 100);
+    }
+    amount = Math.min(amount, subtotal);
+    if (amount > 0 && (!bestDiscount || amount > bestDiscount.amount)) {
+      bestDiscount = { id: offer.id, label: offer.label, amount };
+    }
+  }
+  return bestDiscount;
+}
+
+function validateOrder(body, availability, paymentAvailable, enabledDiscounts) {
   const customer = body && body.customer;
   if (!customer || typeof customer !== "object" || Array.isArray(customer)) {
     return { error: "Please enter your contact and delivery details." };
@@ -157,8 +190,10 @@ function validateOrder(body, availability, paymentAvailable) {
     price: MENU[id].price,
     quantity
   }));
-  const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  if (total > 100_000) return { error: "This order is over the online order limit." };
+  const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  if (subtotal > 100_000) return { error: "This order is over the online order limit." };
+  const discount = getBestDiscount(items, subtotal, enabledDiscounts);
+  const total = subtotal - (discount ? discount.amount : 0);
   return {
     order: {
       code: crypto.randomBytes(5).toString("hex").toUpperCase(),
@@ -171,6 +206,8 @@ function validateOrder(body, availability, paymentAvailable) {
         ...(location ? { location } : {})
       },
       items,
+      subtotal,
+      discount,
       paymentMethod,
       paymentStatus: paymentMethod === "upi" ? "pending" : "pay_on_delivery",
       total,
@@ -207,6 +244,7 @@ function createApp({
   upiPayeeName,
   ordersFile = path.join(ROOT, "data", "orders.json"),
   availabilityFile = path.join(path.dirname(ordersFile), "menu-availability.json"),
+  discountsFile = path.join(path.dirname(ordersFile), "discounts.json"),
   pushSubscriptionsFile = path.join(path.dirname(ordersFile), "push-subscriptions.json"),
   pushPublicKey,
   pushPrivateKey,
@@ -252,8 +290,10 @@ function createApp({
   const pushNotificationsEnabled = hasPushConfiguration;
   let orders;
   let availability;
+  let enabledDiscounts;
   let mutationQueue = Promise.resolve();
   let settingsMutationQueue = Promise.resolve();
+  let discountsMutationQueue = Promise.resolve();
   let pushSubscriptions;
   let pushSubscriptionsQueue = Promise.resolve();
   const sessions = new Map();
@@ -296,6 +336,25 @@ function createApp({
       availability = Object.fromEntries(Object.keys(MENU).map((id) => [id, false]));
     });
 
+  const discountsReady = fs.readFile(discountsFile, "utf8")
+    .then((contents) => {
+      const saved = JSON.parse(contents);
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+        throw new Error("Discount settings must contain a JSON object.");
+      }
+      enabledDiscounts = Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]));
+      for (const [id, enabled] of Object.entries(saved)) {
+        if (!Object.hasOwn(enabledDiscounts, id) || typeof enabled !== "boolean") {
+          throw new Error(`Discount setting for ${id} is invalid.`);
+        }
+        enabledDiscounts[id] = enabled;
+      }
+    })
+    .catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      enabledDiscounts = Object.fromEntries(DISCOUNT_OFFERS.map((offer) => [offer.id, false]));
+    });
+
   const pushSubscriptionsReady = fs.readFile(pushSubscriptionsFile, "utf8")
     .then((contents) => {
       pushSubscriptions = JSON.parse(contents);
@@ -314,6 +373,19 @@ function createApp({
       return mutation();
     });
     settingsMutationQueue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  function mutateDiscountSettings(mutation) {
+    const operation = discountsMutationQueue.then(async () => {
+      await discountsReady;
+      const next = { ...enabledDiscounts };
+      const result = mutation(next);
+      await saveJsonAtomically(discountsFile, next);
+      enabledDiscounts = next;
+      return result;
+    });
+    discountsMutationQueue = operation.then(() => undefined, () => undefined);
     return operation;
   }
 
@@ -408,7 +480,7 @@ function createApp({
       }
 
       if (request.method === "GET" && url.pathname === "/api/menu") {
-        await availabilityReady;
+        await Promise.all([availabilityReady, discountsReady]);
         const items = Object.entries(MENU).map(([id, item]) => ({
           id,
           ...item,
@@ -416,14 +488,15 @@ function createApp({
         }));
         return sendJson(response, 200, {
           items,
+          activeDiscounts: DISCOUNT_OFFERS.filter((offer) => enabledDiscounts[offer.id]),
           upiPayment
         });
       }
 
       if (request.method === "POST" && url.pathname === "/api/orders") {
-        await availabilityReady;
+        await Promise.all([availabilityReady, discountsReady]);
         const body = await readJsonBody(request);
-        const validated = validateOrder(body, availability, upiPayment !== null);
+        const validated = validateOrder(body, availability, upiPayment !== null, enabledDiscounts);
         if (validated.error) return sendJson(response, 400, { error: validated.error });
         const order = await mutateOrders((savedOrders) => {
           savedOrders.unshift(validated.order);
@@ -433,7 +506,13 @@ function createApp({
           console.error("Could not send owner order notification:", error);
         });
         return sendJson(response, 201, {
-          order: { code: order.code, total: order.total, status: order.status }
+          order: {
+            code: order.code,
+            subtotal: order.subtotal,
+            discount: order.discount,
+            total: order.total,
+            status: order.status
+          }
         });
       }
 
@@ -608,6 +687,34 @@ function createApp({
       if (request.method === "GET" && url.pathname === "/api/admin/orders") {
         await ordersReady;
         return sendJson(response, 200, { orders });
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/admin/discounts") {
+        await discountsReady;
+        return sendJson(response, 200, {
+          discounts: DISCOUNT_OFFERS.map((offer) => ({
+            ...offer,
+            enabled: enabledDiscounts[offer.id] === true
+          }))
+        });
+      }
+
+      const discountMatch = url.pathname.match(/^\/api\/admin\/discounts\/([a-z0-9-]+)$/);
+      if (request.method === "PATCH" && discountMatch) {
+        const offer = DISCOUNT_OFFERS.find((entry) => entry.id === discountMatch[1]);
+        if (!offer) return sendJson(response, 404, { error: "Discount offer not found." });
+        const body = await readJsonBody(request);
+        if (!body || typeof body.enabled !== "boolean") {
+          return sendJson(response, 400, { error: "Set enabled to true or false." });
+        }
+        const discount = await mutateDiscountSettings((next) => {
+          next[offer.id] = body.enabled;
+          return {
+            ...offer,
+            enabled: next[offer.id]
+          };
+        });
+        return sendJson(response, 200, { discount });
       }
 
       if (request.method === "GET" && url.pathname === "/api/admin/menu") {

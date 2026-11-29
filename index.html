@@ -123,6 +123,9 @@
     .add-button:hover { background: #24452f; transform: scale(1.06); }
     .add-button:disabled { background: #aaa39a; cursor: not-allowed; transform: none; }
     .menu-status { min-height: 1.3em; margin: -13px 0 19px !important; color: var(--muted); font-size: .82rem; }
+    .discount-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 18px; padding: 12px 14px; border: 1px solid #d5e4d7; border-radius: 13px; background: #f0f7ef; color: var(--green); font-size: .84rem; }
+    .discount-banner strong { margin-right: 4px; }
+    .discount-offer { padding: 5px 9px; border-radius: 999px; background: white; font-weight: 750; }
 
     .order-info { padding: 73px 0; background: #f4eee5; }
     .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
@@ -167,6 +170,7 @@
     .quantity { display: flex; align-items: center; gap: 7px; }
     .quantity button { width: 27px; height: 27px; border: 1px solid var(--line); border-radius: 8px; background: white; }
     .cart-total { display: flex; justify-content: space-between; padding: 14px 0; border-top: 1px solid var(--line); font-weight: 800; }
+    .cart-discount-row { color: var(--green); }
     .checkout-note { margin: 0 0 16px; color: var(--muted); font-size: .78rem; }
     .dialog-inner > .button { width: 100%; }
     .empty-cart { padding: 22px 0; color: var(--muted); text-align: center; }
@@ -317,6 +321,7 @@
           <div><span class="section-kicker">A few house favourites</span><h2>Made for your cravings.</h2></div>
         </div>
         <p class="menu-status" id="menu-status" role="status" aria-live="polite">Checking today's availability…</p>
+        <div class="discount-banner" id="active-discounts" aria-live="polite" hidden></div>
         <div class="menu-grid">
           <article class="food-card" data-id="butter-paneer" data-name="Butter Paneer Bowl" data-price="289">
             <div class="food-image">
@@ -339,7 +344,7 @@
             <div class="food-body">
               <div class="food-title-row"><h3>Chicken Biryani Full</h3></div>
               <p class="food-description">Slow-cooked dum biryani with tender chicken, mint and golden onions.</p>
-              <div class="food-bottom"><span class="price">₹190</span><button class="add-button" type="button" disabled aria-label="Chicken Biryani Full unavailable">Unavailable</button></div>
+              <div class="food-bottom"><span class="price">₹220</span><button class="add-button" type="button" disabled aria-label="Chicken Biryani Full unavailable">Unavailable</button></div>
             </div>
           </article>
            <article class="food-card" data-id="chicken-biryani-mini" data-name="Chicken Biryani Mini" data-price="160">
@@ -351,7 +356,7 @@
             <div class="food-body">
               <div class="food-title-row"><h3>Chicken Biryani Mini</h3></div>
               <p class="food-description">Slow-cooked dum biryani with tender chicken, mint and golden onions.</p>
-              <div class="food-bottom"><span class="price">₹120</span><button class="add-button" type="button" disabled aria-label="Chicken Biryani Mini unavailable">Unavailable</button></div>
+              <div class="food-bottom"><span class="price">₹160</span><button class="add-button" type="button" disabled aria-label="Chicken Biryani Mini unavailable">Unavailable</button></div>
             </div>
           </article>
            <article class="food-card" data-id="egg-fried-rice" data-name="Egg Fried Rice" data-price="149">
@@ -495,6 +500,8 @@
       <div class="dialog-heading"><h2 id="cart-title">Your bag</h2><button class="close-button" id="close-cart" type="button" aria-label="Close bag">×</button></div>
       <div class="cart-items" id="cart-items"></div>
       <div class="cart-total"><span>Subtotal</span><span id="cart-subtotal">₹0</span></div>
+      <div class="cart-total cart-discount-row" id="cart-discount-row" hidden><span id="cart-discount-label">Discount</span><span id="cart-discount-amount">−₹0</span></div>
+      <div class="cart-total"><strong>Total</strong><strong id="cart-total">₹0</strong></div>
       <p class="checkout-note">Continue to checkout to pay using UPI.</p>
       <button class="button button-primary" id="checkout-button" type="button">Continue to checkout <span aria-hidden="true">→</span></button>
       <form class="checkout-form" id="checkout-form" hidden>
@@ -588,6 +595,7 @@
     const cartItems = document.getElementById("cart-items");
     const toast = document.getElementById("toast");
     const menuAvailability = new Map();
+    let activeDiscounts = [];
     let toastTimer;
     let trackedOrder = null;
     let trackingRequestPending = false;
@@ -766,9 +774,47 @@
       toastTimer = window.setTimeout(() => toast.classList.remove("show"), 2200);
     }
 
+    function calculateCartPricing() {
+      const entries = [...cart.entries()];
+      const subtotal = entries.reduce((sum, [, item]) => sum + item.price * item.quantity, 0);
+      const biryaniEntries = entries.filter(([id]) => id.startsWith("chicken-biryani-"));
+      const biryaniQuantity = biryaniEntries.reduce((sum, [, item]) => sum + item.quantity, 0);
+      const biryaniSubtotal = biryaniEntries.reduce((sum, [, item]) => sum + item.price * item.quantity, 0);
+      let discount = null;
+      for (const offer of activeDiscounts) {
+        let amount = 0;
+        if (offer.type === "fixed-order" && biryaniQuantity >= offer.minimumBiryaniQuantity) {
+          amount = offer.amount;
+        } else if (offer.type === "biryani-percentage" && biryaniSubtotal > 0) {
+          amount = Math.round(biryaniSubtotal * offer.percentage / 100);
+        }
+        amount = Math.min(amount, subtotal);
+        if (amount > 0 && (!discount || amount > discount.amount)) {
+          discount = { label: offer.label, amount };
+        }
+      }
+      return { subtotal, discount, total: subtotal - (discount ? discount.amount : 0) };
+    }
+
+    function renderActiveDiscounts() {
+      const container = document.getElementById("active-discounts");
+      container.replaceChildren();
+      container.hidden = activeDiscounts.length === 0;
+      if (container.hidden) return;
+      const heading = document.createElement("strong");
+      heading.textContent = "Active biryani offers:";
+      container.append(heading);
+      for (const offer of activeDiscounts) {
+        const badge = document.createElement("span");
+        badge.className = "discount-offer";
+        badge.textContent = offer.label;
+        container.append(badge);
+      }
+    }
+
     function renderCart() {
       const count = [...cart.values()].reduce((sum, item) => sum + item.quantity, 0);
-      const subtotal = [...cart.values()].reduce((sum, item) => sum + item.price * item.quantity, 0);
+      const pricing = calculateCartPricing();
       cartCount.textContent = count;
       cartItems.replaceChildren();
 
@@ -816,8 +862,15 @@
         }
       }
 
-      document.getElementById("cart-subtotal").textContent = `₹${subtotal}`;
-      document.getElementById("checkout-payment-amount").textContent = `Order total: ₹${subtotal}`;
+      document.getElementById("cart-subtotal").textContent = `₹${pricing.subtotal}`;
+      const discountRow = document.getElementById("cart-discount-row");
+      discountRow.hidden = !pricing.discount;
+      if (pricing.discount) {
+        document.getElementById("cart-discount-label").textContent = pricing.discount.label;
+        document.getElementById("cart-discount-amount").textContent = `−₹${pricing.discount.amount}`;
+      }
+      document.getElementById("cart-total").textContent = `₹${pricing.total}`;
+      document.getElementById("checkout-payment-amount").textContent = `Order total: ₹${pricing.total}`;
       const cartAvailable = [...cart.keys()].every((id) => menuAvailability.get(id) === true);
       const checkoutReady = cart.size > 0 && cartAvailable;
       const checkoutButton = document.getElementById("checkout-button");
@@ -833,13 +886,13 @@
         const parameters = new URLSearchParams({
           pa: upiPayment.upiId,
           pn: upiPayment.payeeName,
-          am: String(subtotal),
+          am: String(pricing.total),
           cu: "INR",
           tn: "Bhargavi Cloud order",
           tr: `BC${Date.now()}`
         });
         upiLink.href = `upi://pay?${parameters.toString()}`;
-        upiLink.textContent = `Pay ₹${subtotal} in UPI app`;
+        upiLink.textContent = `Pay ₹${pricing.total} in UPI app`;
         upiLink.hidden = false;
         copyUpiButton.hidden = false;
       } else {
@@ -863,6 +916,8 @@
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || "Menu availability could not be loaded.");
         upiPayment = data.upiPayment;
+        activeDiscounts = data.activeDiscounts || [];
+        renderActiveDiscounts();
         const paymentAvailable = upiPayment !== null;
         document.getElementById("payment-setup-message").hidden = paymentAvailable;
         document.getElementById("upi-payment-option").hidden = !paymentAvailable;
@@ -889,6 +944,8 @@
           if (!card) continue;
           card.classList.toggle("available", item.available);
           card.classList.toggle("unavailable", !item.available);
+          card.dataset.price = String(item.price);
+          card.querySelector(".price").textContent = `₹${item.price}`;
           card.querySelector(".availability-badge").textContent = item.available ? "Available" : "Unavailable";
           const button = card.querySelector(".add-button");
           button.disabled = !item.available;
