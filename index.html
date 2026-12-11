@@ -126,6 +126,10 @@
     .discount-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 18px; padding: 12px 14px; border: 1px solid #d5e4d7; border-radius: 13px; background: #f0f7ef; color: var(--green); font-size: .94rem; }
     .discount-banner strong { margin-right: 4px; }
     .discount-offer { padding: 5px 9px; border-radius: 999px; background: white; font-weight: 750; }
+    .food-ratings { display: grid; gap: 6px; margin: 0 0 13px; }
+    .menu-rating-summary { margin: 0; color: #795b1e; font-size: .8rem; font-weight: 750; }
+    .menu-rating-comment { margin: 0; color: var(--muted); font-size: .76rem; overflow-wrap: anywhere; }
+    .rate-item-button { justify-self: start; padding: 0; border: 0; background: transparent; color: var(--orange-dark); font-size: .78rem; font-weight: 800; text-decoration: underline; text-underline-offset: 2px; }
 
     .order-info { padding: 73px 0; background: #f4eee5; }
     .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
@@ -233,6 +237,9 @@
     .rating-comment { width: 100%; min-height: 65px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 11px; font: inherit; resize: vertical; }
     .rating-form .button { justify-self: start; }
     .rating-message { margin-top: 13px !important; }
+    .item-rating-form { gap: 12px; }
+    .item-rating-form label { display: grid; gap: 6px; font-size: .8rem; font-weight: 750; }
+    .item-rating-form input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 11px; font: inherit; }
     .my-orders-list { display: grid; gap: 11px; margin-top: 15px; }
     .my-order-card { padding: 14px; border: 1px solid var(--line); border-radius: 13px; background: #f5f0e9; }
     .my-order-card strong { display: block; margin-bottom: 5px; }
@@ -585,6 +592,30 @@
       </form>
     </div>
   </dialog>
+  <dialog id="item-rating-dialog" aria-labelledby="item-rating-title">
+    <div class="dialog-inner">
+      <div class="dialog-heading">
+        <h2 id="item-rating-title">Rate this item</h2>
+        <button class="close-button" id="close-item-rating-dialog" type="button" aria-label="Close item rating">×</button>
+      </div>
+      <p class="checkout-payment-note">Only rate an item from an order that has been delivered. Your comment will be shown publicly with the menu item.</p>
+      <form class="rating-form item-rating-form" id="item-rating-form">
+        <label>Delivered order code<input name="orderCode" type="text" required minlength="10" maxlength="10" autocomplete="off" autocapitalize="characters"></label>
+        <label>Phone number used for the order<input name="phone" type="tel" required maxlength="20" autocomplete="tel"></label>
+        <fieldset>
+          <legend>Rate this item</legend>
+          <label class="rating-choice"><input type="radio" name="itemRating" value="1" required aria-label="1 star"><span aria-hidden="true">★</span></label>
+          <label class="rating-choice"><input type="radio" name="itemRating" value="2" required aria-label="2 stars"><span aria-hidden="true">★</span></label>
+          <label class="rating-choice"><input type="radio" name="itemRating" value="3" required aria-label="3 stars"><span aria-hidden="true">★</span></label>
+          <label class="rating-choice"><input type="radio" name="itemRating" value="4" required aria-label="4 stars"><span aria-hidden="true">★</span></label>
+          <label class="rating-choice"><input type="radio" name="itemRating" value="5" required aria-label="5 stars"><span aria-hidden="true">★</span></label>
+        </fieldset>
+        <textarea class="rating-comment" name="comment" maxlength="300" placeholder="Write a comment (optional)" aria-label="Write a comment (optional)"></textarea>
+        <p class="form-error" id="item-rating-error" role="alert"></p>
+        <button class="button button-primary" type="submit">Send item review</button>
+      </form>
+    </div>
+  </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
@@ -595,6 +626,8 @@
     const cartItems = document.getElementById("cart-items");
     const toast = document.getElementById("toast");
     const menuAvailability = new Map();
+    const itemRatingDialog = document.getElementById("item-rating-dialog");
+    const itemRatingForm = document.getElementById("item-rating-form");
     let activeDiscounts = [];
     let toastTimer;
     let trackedOrder = null;
@@ -774,6 +807,49 @@
       toastTimer = window.setTimeout(() => toast.classList.remove("show"), 2200);
     }
 
+    function renderMenuRatings(card, item) {
+      let ratings = card.querySelector(".food-ratings");
+      if (!ratings) {
+        ratings = document.createElement("div");
+        ratings.className = "food-ratings";
+        card.querySelector(".food-description").after(ratings);
+      }
+      ratings.replaceChildren();
+
+      const summary = document.createElement("p");
+      summary.className = "menu-rating-summary";
+      summary.textContent = item.rating.count
+        ? `★ ${item.rating.average.toFixed(1)} / 5 · ${item.rating.count} ${item.rating.count === 1 ? "rating" : "ratings"}`
+        : "No ratings yet";
+      ratings.append(summary);
+
+      for (const review of item.rating.comments) {
+        const comment = document.createElement("p");
+        comment.className = "menu-rating-comment";
+        comment.textContent = `★ ${review.stars}/5 · ${review.comment}`;
+        ratings.append(comment);
+      }
+
+      const rateButton = document.createElement("button");
+      rateButton.className = "rate-item-button";
+      rateButton.type = "button";
+      rateButton.addEventListener("click", () => {
+        const itemId = card.dataset.id;
+        itemRatingDialog.dataset.itemId = itemId;
+        document.getElementById("item-rating-title").textContent = `Rate ${card.dataset.name}`;
+        itemRatingForm.reset();
+        document.getElementById("item-rating-error").textContent = "";
+        if (trackedOrder) {
+          itemRatingForm.elements.orderCode.value = trackedOrder.code;
+          itemRatingForm.elements.phone.value = trackedOrder.phone;
+        }
+        itemRatingDialog.showModal();
+      });
+      rateButton.textContent = "Rate this item";
+      rateButton.setAttribute("aria-label", `Rate ${item.name}`);
+      ratings.append(rateButton);
+    }
+
     function calculateCartPricing() {
       const entries = [...cart.entries()];
       const subtotal = entries.reduce((sum, [, item]) => sum + item.price * item.quantity, 0);
@@ -951,6 +1027,7 @@
           button.disabled = !item.available;
           button.textContent = item.available ? "Add +" : "Unavailable";
           button.setAttribute("aria-label", item.available ? `Add ${item.name} to bag` : `${item.name} unavailable`);
+          renderMenuRatings(card, item);
         }
         document.getElementById("menu-status").textContent = "Availability is updated by the kitchen.";
         renderCart();
@@ -1163,6 +1240,45 @@
 
     document.getElementById("close-rating-dialog").addEventListener("click", () => {
       document.getElementById("rating-dialog").close();
+    });
+    document.getElementById("close-item-rating-dialog").addEventListener("click", () => {
+      itemRatingDialog.close();
+    });
+    itemRatingDialog.addEventListener("click", (event) => {
+      if (event.target === itemRatingDialog) itemRatingDialog.close();
+    });
+    itemRatingForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const submit = itemRatingForm.querySelector('button[type="submit"]');
+      const error = document.getElementById("item-rating-error");
+      error.textContent = "";
+      submit.disabled = true;
+      try {
+        const formData = new FormData(itemRatingForm);
+        const orderCode = String(formData.get("orderCode")).trim().toUpperCase();
+        const itemId = itemRatingDialog.dataset.itemId;
+        const response = await fetch(
+          `/api/orders/${encodeURIComponent(orderCode)}/items/${encodeURIComponent(itemId)}/rating`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              phone: String(formData.get("phone")).trim(),
+              rating: Number(formData.get("itemRating")),
+              comment: String(formData.get("comment") || "")
+            })
+          }
+        );
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "We couldn't save your item review.");
+        itemRatingDialog.close();
+        showToast("Thanks for reviewing this item");
+        await refreshMenuAvailability();
+      } catch (requestError) {
+        error.textContent = requestError.message || "Unable to save your item review. Please try again.";
+      } finally {
+        submit.disabled = false;
+      }
     });
     document.getElementById("rating-dialog").addEventListener("close", () => {
       ratingDismissed = true;

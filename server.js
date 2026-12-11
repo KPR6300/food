@@ -261,6 +261,34 @@ function normalizeDiscounts(saved) {
   return enabled;
 }
 
+function getMenuRatingSummaries(orders) {
+  const ratingsByItem = Object.fromEntries(Object.keys(MENU).map((id) => [id, []]));
+  for (const order of orders) {
+    if (!order || order.status !== "delivered" || !Array.isArray(order.items) ||
+        !order.itemRatings || typeof order.itemRatings !== "object") continue;
+    for (const [itemId, rating] of Object.entries(order.itemRatings)) {
+      if (!Object.hasOwn(ratingsByItem, itemId) ||
+          !order.items.some((item) => item && item.id === itemId) ||
+          !rating || !Number.isInteger(rating.stars) || rating.stars < 1 || rating.stars > 5) continue;
+      ratingsByItem[itemId].push({
+        stars: rating.stars,
+        comment: typeof rating.comment === "string" ? rating.comment : "",
+        createdAt: typeof rating.createdAt === "string" ? rating.createdAt : ""
+      });
+    }
+  }
+  return Object.fromEntries(Object.entries(ratingsByItem).map(([itemId, ratings]) => {
+    const average = ratings.length
+      ? Math.round(ratings.reduce((sum, rating) => sum + rating.stars, 0) / ratings.length * 10) / 10
+      : null;
+    const comments = ratings
+      .filter((rating) => rating.comment)
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+      .slice(0, 3);
+    return [itemId, { average, count: ratings.length, comments }];
+  }));
+}
+
 async function readOptionalJson(file) {
   try {
     return JSON.parse(await fs.readFile(file, "utf8"));
@@ -478,11 +506,13 @@ function createApp({
       }
 
       if (request.method === "GET" && url.pathname === "/api/menu") {
-        await Promise.all([availabilityReady, discountsReady]);
+        await Promise.all([ordersReady, availabilityReady, discountsReady]);
+        const ratingSummaries = getMenuRatingSummaries(orders);
         const items = Object.entries(MENU).map(([id, item]) => ({
           id,
           ...item,
-          available: availability[id] === true
+          available: availability[id] === true,
+          rating: ratingSummaries[id]
         }));
         return sendJson(response, 200, {
           items,
@@ -591,6 +621,48 @@ function createApp({
           order.rating = { stars, comment, createdAt: new Date().toISOString() };
           order.updatedAt = order.rating.createdAt;
           return { rating: order.rating, order };
+        });
+        if (result.error) return sendJson(response, result.status, { error: result.error });
+        return sendJson(response, 201, { rating: result.rating });
+      }
+
+      const itemRatingMatch = url.pathname.match(/^\/api\/orders\/([A-Fa-f0-9]{10})\/items\/([a-z0-9-]+)\/rating$/);
+      if (request.method === "POST" && itemRatingMatch) {
+        const body = await readJsonBody(request);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.comment !== undefined && typeof body.comment !== "string")) {
+          return sendJson(response, 400, { error: "Please send a valid item rating and optional comment." });
+        }
+        const phone = typeof body.phone === "string" ? normalizePhone(body.phone) : "";
+        const stars = body.rating;
+        const comment = typeof body.comment === "string" ? body.comment.trim() : "";
+        if (phone.length < 10 || phone.length > 15) {
+          return sendJson(response, 400, { error: "Enter the phone number used for this order." });
+        }
+        if (!Number.isInteger(stars) || stars < 1 || stars > 5 || comment.length > 300) {
+          return sendJson(response, 400, { error: "Choose 1–5 stars and keep your comment under 300 characters." });
+        }
+        const itemId = itemRatingMatch[2];
+        if (!Object.hasOwn(MENU, itemId)) return sendJson(response, 404, { error: "Menu item not found." });
+        const result = await mutateOrders((savedOrders) => {
+          const order = savedOrders.find((entry) => entry.code === itemRatingMatch[1].toUpperCase());
+          if (!order || order.customer.phone !== phone) return { error: "Order not found.", status: 404 };
+          if (order.status !== "delivered") {
+            return { error: "You can rate an item after your order is delivered.", status: 409 };
+          }
+          if (!order.items.some((item) => item.id === itemId)) {
+            return { error: "This item was not included in that order.", status: 403 };
+          }
+          if (order.itemRatings === undefined) order.itemRatings = {};
+          if (!order.itemRatings || typeof order.itemRatings !== "object" || Array.isArray(order.itemRatings)) {
+            throw new Error("Item ratings for this order are invalid.");
+          }
+          if (order.itemRatings[itemId]) {
+            return { error: "You have already rated this item in that order.", status: 409 };
+          }
+          order.itemRatings[itemId] = { stars, comment, createdAt: new Date().toISOString() };
+          order.updatedAt = order.itemRatings[itemId].createdAt;
+          return { rating: order.itemRatings[itemId] };
         });
         if (result.error) return sendJson(response, result.status, { error: result.error });
         return sendJson(response, 201, { rating: result.rating });

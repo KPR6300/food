@@ -148,6 +148,7 @@ test("COD and UPI orders enforce menu availability and owner settings", async (c
     ["chocolate-cake", "Chocolate Cake Slice", 99],
     ["mango-lassi", "Mango Lassi", 119]
   ]);
+  assert.ok(initialMenuData.items.every((item) => item.rating.count === 0 && item.rating.average === null));
 
   const customer = {
     name: "A Customer",
@@ -260,6 +261,12 @@ test("COD and UPI orders enforce menu availability and owner settings", async (c
     body: JSON.stringify({ phone: "9876543210", rating: 5, comment: "Great meal" })
   });
   assert.equal(prematureRating.status, 409);
+  const prematureItemRating = await fetch(`${baseUrl}/api/orders/${order.code}/items/butter-paneer/rating`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: "9876543210", rating: 5, comment: "Fresh and tasty" })
+  });
+  assert.equal(prematureItemRating.status, 409);
 
   const delivered = await fetch(`${baseUrl}/api/admin/orders/${order.code}/status`, {
     method: "PATCH",
@@ -267,6 +274,38 @@ test("COD and UPI orders enforce menu availability and owner settings", async (c
     body: JSON.stringify({ status: "delivered" })
   });
   assert.equal(delivered.status, 200);
+  const itemRatingForWrongPhone = await fetch(`${baseUrl}/api/orders/${order.code}/items/butter-paneer/rating`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: "9999999999", rating: 5, comment: "Fresh and tasty" })
+  });
+  assert.equal(itemRatingForWrongPhone.status, 404);
+  const itemNotInOrder = await fetch(`${baseUrl}/api/orders/${order.code}/items/chicken-biryani-full/rating`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: "9876543210", rating: 5, comment: "Fresh and tasty" })
+  });
+  assert.equal(itemNotInOrder.status, 403);
+  const itemRatingResponse = await fetch(`${baseUrl}/api/orders/${order.code}/items/butter-paneer/rating`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: "987-654-3210", rating: 5, comment: "Fresh and tasty" })
+  });
+  assert.equal(itemRatingResponse.status, 201);
+  const duplicateItemRating = await fetch(`${baseUrl}/api/orders/${order.code}/items/butter-paneer/rating`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: "9876543210", rating: 4, comment: "Changed my mind" })
+  });
+  assert.equal(duplicateItemRating.status, 409);
+  const menuWithItemRating = await fetch(`${baseUrl}/api/menu`);
+  const menuRatings = (await menuWithItemRating.json()).items;
+  const paneerRating = menuRatings.find((item) => item.id === "butter-paneer").rating;
+  assert.equal(paneerRating.average, 5);
+  assert.equal(paneerRating.count, 1);
+  assert.deepEqual(paneerRating.comments.map((entry) => [entry.stars, entry.comment]), [[5, "Fresh and tasty"]]);
+  assert.equal(menuRatings.find((item) => item.id === "mango-lassi").rating.count, 0);
+
   const ratingForWrongPhone = await fetch(`${baseUrl}/api/orders/${order.code}/rating`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

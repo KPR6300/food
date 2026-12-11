@@ -29,7 +29,7 @@ The **My orders** page shows orders matching the entered mobile number without a
 
 Customers can search or tap the OpenStreetMap-powered checkout map, or share their current location, to fill in their delivery address. Location access is optional and requires browser permission. Map searches and reverse address lookups are sent to OpenStreetMap's public Nominatim service; selected coordinates are saved with the order and shown to the owner as a map link. Customers can also enter the address manually.
 
-Customers can leave one 1–5 star rating and an optional comment after the order is marked delivered. The owner can see feedback alongside the order in the dashboard.
+After an order is delivered, customers can rate each item in that order once (1–5 stars) with an optional comment, using the order code and phone number. The average rating and up to three recent public comments appear beneath each menu item. The existing overall order rating remains available too.
 
 Orders, menu availability, discounts, and push subscriptions are saved as JSON files in `data`.
 
