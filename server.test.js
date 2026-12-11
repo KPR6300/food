@@ -8,60 +8,6 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { createApp } = require("./server");
 
-function createMemoryMysqlPool() {
-  const tables = {
-    metadata: new Map(),
-    orders: new Map(),
-    availability: new Map(),
-    discounts: new Map(),
-    subscriptions: new Map()
-  };
-  async function execute(sql, values = []) {
-    if (sql.startsWith("SELECT meta_value")) {
-      const value = tables.metadata.get(values[0]);
-      return [[...(value === undefined ? [] : [{ meta_value: value }])]];
-    }
-    if (sql.startsWith("SELECT order_data")) {
-      return [[...tables.orders.values()].map(({ order_data }) => ({ order_data }))];
-    }
-    if (sql.startsWith("SELECT item_id")) {
-      return [[...tables.availability.entries()].map(([item_id, available]) => ({ item_id, available }))];
-    }
-    if (sql.startsWith("SELECT discount_id")) {
-      return [[...tables.discounts.entries()].map(([discount_id, enabled]) => ({ discount_id, enabled }))];
-    }
-    if (sql.startsWith("SELECT subscription_data")) {
-      return [[...tables.subscriptions.values()].map((subscription_data) => ({ subscription_data }))];
-    }
-    if (sql.startsWith("INSERT INTO app_metadata")) {
-      tables.metadata.set(values[0], values[1]);
-    } else if (sql.startsWith("INSERT INTO orders")) {
-      tables.orders.set(values[0], { order_data: JSON.parse(values[2]) });
-    } else if (sql.startsWith("INSERT INTO menu_availability")) {
-      tables.availability.set(values[0], Boolean(values[1]));
-    } else if (sql.startsWith("INSERT INTO discounts")) {
-      tables.discounts.set(values[0], Boolean(values[1]));
-    } else if (sql.startsWith("INSERT INTO push_subscriptions")) {
-      tables.subscriptions.set(values[0], JSON.parse(values[1]));
-    } else if (sql.startsWith("DELETE FROM push_subscriptions")) {
-      tables.subscriptions.clear();
-    }
-    return [{ affectedRows: 1 }];
-  }
-  return {
-    execute,
-    async getConnection() {
-      return {
-        execute,
-        async beginTransaction() {},
-        async commit() {},
-        async rollback() {},
-        release() {}
-      };
-    }
-  };
-}
-
 test("owner dashboard inline script is valid JavaScript", async () => {
   const html = await fs.readFile(path.join(__dirname, "admin.html"), "utf8");
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
@@ -69,8 +15,8 @@ test("owner dashboard inline script is valid JavaScript", async () => {
   assert.doesNotThrow(() => new vm.Script(scripts[0][1]));
 });
 
-test("MySQL storage imports JSON data once and persists owner availability", async (context) => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloud-kitchen-mysql-"));
+test("JSON storage persists owner availability and orders", async (context) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloud-kitchen-json-"));
   const ordersFile = path.join(directory, "orders.json");
   const availabilityFile = path.join(directory, "menu-availability.json");
   const discountsFile = path.join(directory, "discounts.json");
@@ -84,13 +30,11 @@ test("MySQL storage imports JSON data once and persists owner availability", asy
   }]));
   await fs.writeFile(availabilityFile, JSON.stringify({ "chicken-biryani": true }));
   await fs.writeFile(discountsFile, JSON.stringify({ "biryani-50": true }));
-  const databasePool = createMemoryMysqlPool();
   const options = {
     adminPassword: "a-unique-test-password",
     ordersFile,
     availabilityFile,
-    discountsFile,
-    databasePool
+    discountsFile
   };
   let server = createApp(options);
   await server.storageReady;
@@ -392,17 +336,30 @@ test("owner password must be configured securely", () => {
   assert.throws(() => createApp({ adminPassword: "short" }), /at least 12 characters/);
 });
 
-test("owner push subscriptions are protected and persist across requests", async (context) => {
+test("owner push subscriptions persist and deliver alerts without an open dashboard", async (context) => {
   const webPushModule = await import("web-push");
   const vapidKeys = webPushModule.generateVAPIDKeys();
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cloud-kitchen-push-"));
+  const availabilityFile = path.join(directory, "menu-availability.json");
+  await fs.writeFile(availabilityFile, JSON.stringify({ "butter-paneer": true }));
+  let resolvePushDelivery;
+  const pushDelivery = new Promise((resolve) => {
+    resolvePushDelivery = resolve;
+  });
   const server = createApp({
     adminPassword: "a-unique-test-password",
     ordersFile: path.join(directory, "orders.json"),
+    availabilityFile,
     pushSubscriptionsFile: path.join(directory, "push-subscriptions.json"),
     pushPublicKey: vapidKeys.publicKey,
     pushPrivateKey: vapidKeys.privateKey,
-    pushSubject: "mailto:owner@example.com"
+    pushSubject: "mailto:owner@example.com",
+    pushClient: {
+      setVapidDetails() {},
+      async sendNotification(subscription, payload) {
+        resolvePushDelivery({ subscription, payload: JSON.parse(payload) });
+      }
+    }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   context.after(async () => {
@@ -445,12 +402,57 @@ test("owner push subscriptions are protected and persist across requests", async
   assert.equal(saved.status, 201);
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, "push-subscriptions.json"), "utf8")), [subscription]);
 
+  const orderResponse = await fetch(`${baseUrl}/api/orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      customer: {
+        name: "A Customer",
+        phone: "9876543210",
+        address: "12 Example Road, Bengaluru",
+        paymentMethod: "cash_on_delivery"
+      },
+      items: [{ id: "butter-paneer", quantity: 1 }]
+    })
+  });
+  assert.equal(orderResponse.status, 201);
+  const delivered = await pushDelivery;
+  assert.equal(delivered.subscription.endpoint, subscription.endpoint);
+  assert.equal(delivered.payload.title, "New order received");
+  assert.match(delivered.payload.body, /Total ₹289/);
+
   const worker = await fetch(`${baseUrl}/service-worker.js`);
   assert.equal(worker.status, 200);
   assert.match(worker.headers.get("content-type"), /javascript/);
   const workerScript = await worker.text();
   assert.match(workerScript, /showNotification/);
   assert.doesNotThrow(() => new vm.Script(workerScript));
+  const handlers = new Map();
+  const notifications = [];
+  const fakeSelf = {
+    addEventListener(name, handler) {
+      handlers.set(name, handler);
+    },
+    registration: {
+      showNotification(title, options) {
+        notifications.push({ title, options });
+        return Promise.resolve();
+      }
+    },
+    location: { origin: "https://example.test" },
+    clients: { matchAll: async () => [], openWindow: async () => undefined }
+  };
+  vm.runInNewContext(workerScript, { self: fakeSelf, URL, console });
+  let notificationShown;
+  handlers.get("push")({
+    data: { json: () => delivered.payload },
+    waitUntil(promise) {
+      notificationShown = promise;
+    }
+  });
+  await notificationShown;
+  assert.equal(notifications[0].title, delivered.payload.title);
+  assert.equal(notifications[0].options.body, delivered.payload.body);
 
   const removed = await fetch(`${baseUrl}/api/admin/push/subscriptions`, {
     method: "DELETE",
